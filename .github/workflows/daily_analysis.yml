@@ -1,0 +1,209 @@
+name: 每日股票分析（云端）
+
+on:
+  schedule:
+    - cron: '0 10 * * 1-5'   # 北京时间 18:00 全量复盘（不含个人持仓）
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 运行模式
+        required: true
+        default: full
+        type: choice
+        options:
+          - full          # 完整分析（股票 + 大盘）
+          - market-only   # 仅大盘复盘
+          - stocks-only   # 仅股票分析
+      force_run:
+        description: 强制运行（跳过交易日检查）
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: dsa-cloud
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # ===== 敏感项：全部来自 GitHub Secrets（不要写进仓库）=====
+      STOCK_LIST: ${{ secrets.STOCK_LIST }}
+      LLM_MINIMAX_API_KEY: ${{ secrets.LLM_MINIMAX_API_KEY }}
+      MINIMAX_API_KEYS: ${{ secrets.MINIMAX_API_KEYS }}
+      ANSPIRE_API_KEYS: ${{ secrets.ANSPIRE_API_KEYS }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      TAVILY_API_KEYS: ${{ secrets.TAVILY_API_KEYS }}
+      SERPAPI_API_KEYS: ${{ secrets.SERPAPI_API_KEYS }}
+      BRAVE_API_KEYS: ${{ secrets.BRAVE_API_KEYS }}
+      EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+      EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+      EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }}
+
+      # ===== 非敏感项：与本机 .env 保持一致 =====
+      TZ: Asia/Shanghai
+      DATABASE_PATH: ./data/stock_analysis.db
+      SQLITE_WAL_ENABLED: 'true'
+      SQLITE_BUSY_TIMEOUT_MS: '5000'
+      SQLITE_WRITE_RETRY_MAX: '3'
+      SQLITE_WRITE_RETRY_BASE_DELAY: '0.1'
+      BACKTEST_ENABLED: 'true'
+      BACKTEST_EVAL_WINDOW_DAYS: '10'
+      BACKTEST_MIN_AGE_DAYS: '14'
+      BACKTEST_ENGINE_VERSION: v1
+      BACKTEST_NEUTRAL_BAND_PCT: '2.0'
+      SCHEDULE_ENABLED: 'false'
+      RUN_IMMEDIATELY: 'true'
+      MARKET_REVIEW_ENABLED: 'true'
+      USE_PROXY: 'false'
+      LOG_DIR: ./logs
+      LOG_LEVEL: INFO
+      MAX_WORKERS: '1'
+      DEBUG: 'false'
+      WEBUI_ENABLED: 'false'
+      REPORT_TYPE: full
+      REPORT_LANGUAGE: zh
+      TRADING_DAY_CHECK_ENABLED: 'true'
+      REALTIME_SOURCE_PRIORITY: tencent,akshare_sina
+      ENABLE_CHIP_DISTRIBUTION: 'false'
+      LLM_CHANNELS: minimax
+      LLM_MINIMAX_PROTOCOL: openai
+      LLM_MINIMAX_BASE_URL: https://api.minimax.chat/v1
+      LLM_MINIMAX_MODELS: MiniMax-M3,MiniMax-M2.7
+      LLM_THINKING_DISABLED_MODELS: MiniMax-M3
+      EMAIL_SENDER_NAME: daily_stock_analysis 股票分析助手
+      EFINANCE_PRIORITY: '99'
+      AKSHARE_PRIORITY: '1'
+      AKSHARE_HISTORY_SOURCE_ORDER: sina,tx,em
+      AKSHARE_ETF_SOURCE_ORDER: sina,em
+      ENABLE_REALTIME_QUOTE: 'true'
+      PYTDX_COOLDOWN_SECONDS: '3600'
+      SEARXNG_PUBLIC_INSTANCES_ENABLED: 'false'
+      DINGTALK_STREAM_ENABLED: 'false'
+      FEISHU_STREAM_ENABLED: 'false'
+
+    steps:
+      - name: 随机延迟（避免固定时刻访问）
+        run: sleep $((RANDOM % 60))
+
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 设置 Python 环境
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 安装依赖
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 恢复历史数据库（滚动缓存）
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: dsa-db-${{ github.run_id }}
+          restore-keys: |
+            dsa-db-
+
+      - name: 创建必要目录
+        run: mkdir -p data logs reports
+        # 说明：本仓库不含持仓规则文件，云端报告也不含个人持仓。
+        # 持仓相关的方案表与档位判定由本地脚本产出（见 README「分工」）。
+
+      - name: 执行分析
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            MODE="full"
+          else
+            MODE="${{ inputs.mode }}"
+          fi
+          FORCE_ARG=""
+          if [ "${{ inputs.force_run }}" = "true" ]; then
+            FORCE_ARG="--force-run"
+          fi
+          echo "运行模式: $MODE"
+
+          if [ "$MODE" = "market-only" ]; then
+            python main.py --market-review $FORCE_ARG
+          elif [ "$MODE" = "stocks-only" ]; then
+            python main.py --no-market-review $FORCE_ARG
+          else
+            python main.py $FORCE_ARG
+          fi
+
+      - name: 上传报告与日志
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: analysis-reports-${{ github.run_number }}
+          path: |
+            reports/
+            logs/
+          retention-days: 30
+
+      - name: 提交报告回仓库（供 Pages 站点使用）
+        run: |
+          if [ -z "$(ls -A reports 2>/dev/null)" ]; then
+            echo "本次没有新报告，跳过提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f reports/   # reports/ 在 .gitignore 中，这里必须强制添加
+          if git diff --cached --quiet; then
+            echo "报告无变化，跳过提交"
+          else
+            git commit -m "chore: daily report $(date +%Y%m%d)"
+            git push
+          fi
+
+  publish:
+    needs: analyze
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+
+      - name: 设置 Python 环境
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: 安装渲染依赖
+        run: pip install markdown2
+
+      - name: 生成报告站点
+        env:
+          # 默认脱敏；设为 true 才会把成本/仓位/档位发布到公开网页
+          PAGES_PUBLISH_FULL: ${{ vars.PAGES_PUBLISH_FULL }}
+        run: python scripts/build_report_site.py --reports reports --out _site
+
+      - name: 配置 Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传站点产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: 部署到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
